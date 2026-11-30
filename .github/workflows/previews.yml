@@ -1,0 +1,104 @@
+name: Pull request previews
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, closed]
+  schedule:
+    - cron: '41 3 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  STATE_BUCKET: ${{ vars.PREVIEW_STATE_BUCKET }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  discover:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      pull-requests: read
+    outputs:
+      targets: ${{ steps.targets.outputs.prs }}
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: github.event_name != 'pull_request'
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: ${{ vars.PREVIEW_DEPLOY_ROLE_ARN }}
+      - id: targets
+        env:
+          EVENT_PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$EVENT_PR" ]]; then
+            echo "prs=[$EVENT_PR]" >> "$GITHUB_OUTPUT"
+          else
+            keys=$(aws s3api list-objects-v2 --bucket "$STATE_BUCKET" --prefix previews/ --output json)
+            prs=$(jq -c '[.Contents[]?.Key | select(test("^previews/[0-9]+/terraform[.]tfstate$")) | split("/")[1] | tonumber] | unique' <<< "$keys")
+            echo "prs=$prs" >> "$GITHUB_OUTPUT"
+          fi
+  reconcile:
+    needs: discover
+    if: needs.discover.outputs.targets != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        pr: ${{ fromJSON(needs.discover.outputs.targets) }}
+    concurrency:
+      group: aws-preview-pr-${{ matrix.pr }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    env:
+      PR: ${{ matrix.pr }}
+      TF_IN_AUTOMATION: 'true'
+      TF_VAR_execution_role_arn: ${{ vars.PREVIEW_LAMBDA_ROLE_ARN }}
+      TF_VAR_pr: ${{ matrix.pr }}
+    steps:
+      - id: pr
+        run: |
+          set -euo pipefail
+          json=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
+          state=$(jq -r .state <<< "$json")
+          sha=$(jq -r .head.sha <<< "$json")
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - if: github.event_name == 'pull_request' || steps.pr.outputs.state == 'closed'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.pr.outputs.state == 'open' && steps.pr.outputs.sha || github.event.repository.default_branch }}
+          persist-credentials: false
+      - if: github.event_name == 'pull_request' || steps.pr.outputs.state == 'closed'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: ${{ vars.PREVIEW_DEPLOY_ROLE_ARN }}
+      - if: github.event_name == 'pull_request' || steps.pr.outputs.state == 'closed'
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.11.4
+          terraform_wrapper: false
+      - if: github.event_name == 'pull_request' || steps.pr.outputs.state == 'closed'
+        env:
+          STATE: ${{ steps.pr.outputs.state }}
+          TF_VAR_commit_sha: ${{ steps.pr.outputs.sha }}
+        run: |
+          set -euo pipefail
+          key="previews/$PR/terraform.tfstate"
+          zip -q app.zip app.py
+          terraform init -input=false -backend-config="bucket=$STATE_BUCKET" -backend-config="key=$key" -backend-config="region=$AWS_REGION" -backend-config="use_lockfile=true"
+          if [[ "$STATE" == closed ]]; then
+            terraform destroy -auto-approve -input=false -lock-timeout=2m
+            aws s3api delete-object --bucket "$STATE_BUCKET" --key "$key"
+          else
+            terraform apply -auto-approve -input=false -lock-timeout=2m
+            url=$(terraform output -raw url)
+            curl -fsS --retry 8 --retry-all-errors --retry-delay 3 --max-time 15 "${url%/}/health" | jq -e --arg sha "$TF_VAR_commit_sha" '.status == "ok" and .commit == $sha'
+            gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body "Preview for $TF_VAR_commit_sha: $url"
+          fi
